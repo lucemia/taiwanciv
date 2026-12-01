@@ -31,9 +31,23 @@ python3 -m http.server 8766 -d web      # 打開 http://127.0.0.1:8766/
 ```bash
 uv run python -m pipeline.taiwan_fetch          # 下載原始資料
 uv run --group build python -m pipeline.taiwan  # 產生 web/data/tw/*.json
+uv run python -m pipeline.taiwan_election        # 中選會開票結果 → web/data/tw/election.json
 ```
 
 操作：拖曳平移、滾輪或兩指縮放；`/` 搜尋城市、縣市、鄉鎮市區；底部切換透鏡；右上「百科」看每個數字的來源與檔案雜湊。
+
+## 選戰兵棋（遊戲模式，`web/game.html`）
+
+**依中選會開票結果劃分，純屬遊戲。** 地圖右上「選戰兵棋」進入，atlas 模式不受影響。
+
+- 每個鄉鎮市區歸給 2026-11-28 直轄市長／縣市長選舉在該區**得票最多的候選人**（例：臺北市 12 區分屬蔣萬安軍 10 區、沈伯洋軍 2 區）；
+  兵力＝該候選人在該區得票 ÷ 1,000（無條件進位，至少 1）。可切換「依政黨合併」（無黨籍及未經政黨推薦者合為一軍）。
+- 回合制：回合開始依區數增援到前線，點自己的區再點相鄰敵區進攻（亂數有種子，可重玩）；其他各軍由電腦操作。
+  離島以海路相連。統一全部區勝利、失去所有區敗北，或第 40 回合依區數排名。完整規則在遊戲內「遊戲說明」。
+- 顏色用與政黨慣用色無關的中性配色，相鄰的軍不同色：避免顏色暗示立場，也讓同黨不同縣市的候選人分得開。
+- 不參與遊戲：鹽埕區、新興區、永和區、中區（面積小於一格、沒有格子）。只用真實開票數字，不對任何候選人或政黨做評價。
+
+![選戰兵棋：選軍畫面](docs/images/election-setup.jpg)
 
 ## 資料來源與授權
 
@@ -44,12 +58,13 @@ uv run --group build python -m pipeline.taiwan  # 產生 web/data/tw/*.json
 | [綜稅綜合所得總額全國各縣市鄉鎮村里統計分析表](https://data.gov.tw/dataset/103066) | 財政部財政資訊中心 | 112年度（2023 年所得） | 政府資料開放授權條款－第1版 | 所得中位數、平均數 |
 | [110年工業及服務業普查](https://data.gov.tw/dataset/10905)（地區別統計表、綜合報告表36） | 行政院主計總處 | 110年底（2021） | 政府資料開放授權條款－第1版 | 金幣（生產總額）、各行業從業員工、產業區 |
 | [人力資源調查縣市別失業率](https://data.gov.tw/dataset/6640) | 行政院主計總處 | 2025 年平均 | 政府資料開放授權條款－第1版 | 縣市失業率 |
+| [選舉資料庫](https://db.cec.gov.tw/)（[data.gov.tw/dataset/13119](https://data.gov.tw/dataset/13119)）：115年直轄市長選舉、115年縣市長選舉 鄉鎮市區開票結果 | 中央選舉委員會 | 2026-11-28 投票 | 政府資料開放授權條款－第1版 | 選戰兵棋的初始版圖與兵力 |
 | [Sentinel-2 10m Land Use/Land Cover](https://livingatlas.arcgis.com/landcover/) | Esri, Impact Observatory, Microsoft | 最新年度圖層 | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | 地形底圖的土地覆蓋、森林與建成區比例 |
 | [ETOPO1 Global Relief Model](https://www.ncei.noaa.gov/products/etopo-global-relief-model)（經 ERDDAP） | NOAA National Centers for Environmental Information | ETOPO1（1 弧分） | 美國政府著作，公有領域 | 高度、起伏、水深 |
 | [Natural Earth](https://www.naturalearthdata.com/) admin 0 countries | Natural Earth | v5.1.2 | 公有領域 | 金門、馬祖對岸陸地輪廓 |
 
 **出處標示**（依政府資料開放授權條款－第1版）：本專案使用內政部、內政部國土測繪中心、內政部戶政司、財政部財政資訊中心、
-行政院主計總處提供之開放資料，依「[政府資料開放授權條款－第1版](https://data.gov.tw/license)」使用；資料經加總、
+行政院主計總處、中央選舉委員會提供之開放資料，依「[政府資料開放授權條款－第1版](https://data.gov.tw/license)」使用；資料經加總、
 換算與轉換成地圖格式，不代表提供機關立場。
 
 **Esri Land Cover**：Karra, K., Kontgis, C., et al., "Global land use/land cover with Sentinel-2 and deep learning,"

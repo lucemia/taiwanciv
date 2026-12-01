@@ -1,0 +1,468 @@
+// 選戰兵棋: a small turn-based game on the taiwanciv hex map. Territories are the townships (鄉鎮市區); each starts
+// with the mayoral candidate who got the most votes there (CEC results, 2026-11-28), troops = votes / 1,000.
+// Standalone page (web/game.html): the atlas is untouched. Rules are in the page's help dialog and below.
+import { makeGrid } from "../hex.js";
+
+const DATA = new URL("../../data/tw/", import.meta.url);
+const TROOP_UNIT = 1000; // votes per troop
+const MAX_TURNS = 40;
+const AI_ATTACKS = 4;
+const DEF_EDGE = 1.2; // defender weight in each battle round
+// Neutral categorical palette, deliberately unrelated to party colours (no blue/green/orange/white party cues).
+const PALETTE = ["#8e7cc3", "#c9a227", "#4fa3a5", "#c46a8a", "#7f9c4a", "#b87d4b", "#5f7fb8", "#a65e5e",
+  "#6fb58a", "#9c6fb5", "#c48f3b", "#4b8f8c", "#b5a36f", "#7a6a9c", "#a0845a", "#5c9c6b"];
+
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmt = (n) => Number(n).toLocaleString("zh-TW");
+
+function rng(seed) {
+  let s = seed % 2147483647 || 1;
+  return () => (s = (s * 16807) % 2147483647) / 2147483647;
+}
+
+const [world, election] = await Promise.all(
+  ["world.json", "election.json"].map((f) => fetch(new URL(f, DATA)).then((r) => r.json())));
+const g = makeGrid(world.grid);
+const county = world.county;
+const towns = world.counties.map((t, i) => ({ i, ...t, county: t.state, cells: [], adj: new Set(), e: election.towns[i] }));
+for (let c = 0; c < g.size; c++) if (county[c] >= 0) towns[county[c]].cells.push(c);
+const play = towns.filter((t) => t.cells.length);
+// anchors: the town's cell nearest its centroid
+for (const t of play) {
+  const mx = t.cells.reduce((a, c) => a + g.cx(c), 0) / t.cells.length;
+  const my = t.cells.reduce((a, c) => a + g.cy(c), 0) / t.cells.length;
+  t.anchor = t.cells.reduce((b, c) => ((g.cx(c) - mx) ** 2 + (g.cy(c) - my) ** 2 < (g.cx(b) - mx) ** 2 + (g.cy(b) - my) ** 2 ? c : b));
+  t.ax = g.cx(t.anchor); t.ay = g.cy(t.anchor);
+}
+// adjacency over hex neighbours
+for (let c = 0; c < g.size; c++) {
+  const a = county[c];
+  if (a < 0) continue;
+  for (let d = 0; d < 6; d++) {
+    const j = g.neighbour(c, d);
+    if (j >= 0 && county[j] >= 0 && county[j] !== a) { towns[a].adj.add(county[j]); towns[county[j]].adj.add(a); }
+  }
+}
+// sea routes: join every island group to the nearest town of the group containing the most towns
+const seaLinks = [];
+{
+  const comp = new Map();
+  const groups = [];
+  for (const t of play) {
+    if (comp.has(t.i)) continue;
+    const grp = [];
+    const stack = [t.i];
+    comp.set(t.i, groups.length);
+    while (stack.length) {
+      const x = stack.pop();
+      grp.push(x);
+      for (const y of towns[x].adj) if (!comp.has(y)) { comp.set(y, groups.length); stack.push(y); }
+    }
+    groups.push(grp);
+  }
+  const main = groups.reduce((a, b) => (b.length > a.length ? b : a));
+  const joined = new Set(main);
+  for (const grp of groups) {
+    if (grp === main) continue;
+    let best = null;
+    for (const a of grp) for (const b of joined) {
+      const d = Math.hypot(towns[a].ax - towns[b].ax, towns[a].ay - towns[b].ay);
+      if (!best || d < best[2]) best = [a, b, d];
+    }
+    towns[best[0]].adj.add(best[1]); towns[best[1]].adj.add(best[0]);
+    seaLinks.push([best[0], best[1]]);
+    for (const a of grp) joined.add(a);
+  }
+}
+
+// --- armies -----------------------------------------------------------------------------------------------------
+const partyLabel = (p) => (p === "無黨籍及未經政黨推薦" ? "無黨籍（合併）" : p);
+function buildArmies(mode) {
+  const armies = new Map();
+  for (const t of play) {
+    const w = t.e.cands.find((c) => c.no === t.e.winner);
+    const key = mode === "party" ? w.party : `${t.county}|${w.name}`;
+    if (!armies.has(key)) {
+      armies.set(key, mode === "party"
+        ? { key, name: `${partyLabel(w.party)}軍`, sub: "依政黨合併", towns: 0, votes: 0 }
+        : { key, name: `${w.name}軍`, sub: `${t.county} · ${w.party === "無黨籍及未經政黨推薦" ? "無黨籍" : w.party}`, towns: 0, votes: 0 });
+    }
+    const a = armies.get(key);
+    a.towns++; a.votes += w.votes;
+    t.startArmy = key;
+    t.startTroops = Math.max(1, Math.ceil(w.votes / TROOP_UNIT));
+  }
+  const list = [...armies.values()].sort((a, b) => b.towns - a.towns || b.votes - a.votes);
+  // colour: greedy so that neighbouring armies differ
+  const touch = new Map(list.map((a) => [a.key, new Set()]));
+  for (const t of play) for (const u of t.adj) if (towns[u].startArmy !== t.startArmy) touch.get(t.startArmy).add(towns[u].startArmy);
+  // colour: no two touching armies share one, and among the free colours take the least used (spreads the palette)
+  const uses = new Map(PALETTE.map((c) => [c, 0]));
+  list.forEach((a, k) => {
+    const used = new Set([...touch.get(a.key)].map((x) => armies.get(x).color).filter(Boolean));
+    const free = PALETTE.filter((c) => !used.has(c));
+    a.color = free.length ? free.reduce((b, c) => (uses.get(c) < uses.get(b) ? c : b)) : PALETTE[k % PALETTE.length];
+    uses.set(a.color, uses.get(a.color) + 1);
+  });
+  return { list, byKey: armies };
+}
+
+// --- game state -------------------------------------------------------------------------------------------------
+let mode = "cand";
+let armies = buildArmies(mode);
+let S = null; // {player, owner[], troops[], turn, rand, seed, over, log[]}
+let chosen = armies.list[0].key;
+let selected = null; // town index chosen as attack origin
+let inspect = null; // town index shown in the panel
+
+function newGame(seed = Math.floor(Math.random() * 1e6)) {
+  S = { player: chosen, owner: [], troops: [], turn: 1, seed, rand: rng(seed), over: null, log: [], alive: null };
+  for (const t of play) { S.owner[t.i] = t.startArmy; S.troops[t.i] = t.startTroops; }
+  selected = null;
+  log(`第 1 回合開始。你是 ${armies.byKey.get(S.player).name}（種子 ${seed}）。`, true);
+  reinforce(S.player);
+  render();
+}
+const owned = (k) => play.filter((t) => S.owner[t.i] === k);
+const enemyAdj = (t) => [...t.adj].filter((u) => S.owner[u] !== S.owner[t.i] && towns[u].cells.length);
+function log(text, me = false) { S.log.unshift({ text, me }); if (S.log.length > 200) S.log.pop(); }
+
+function reinforce(k) {
+  const mine = owned(k);
+  if (!mine.length) return 0;
+  const n = Math.max(3, Math.ceil(mine.length / 3));
+  const front = mine.filter((t) => enemyAdj(t).length);
+  const tgt = front.length ? front : mine;
+  tgt.sort((a, b) => S.troops[a.i] - S.troops[b.i]);
+  for (let x = 0; x < n; x++) S.troops[tgt[x % tgt.length].i]++;
+  if (k === S.player) log(`增援 ${n} 兵，分到 ${tgt.length} 個前線區。`, true);
+  return n;
+}
+
+function battle(from, to) {
+  const atkArmy = S.owner[from], defArmy = S.owner[to];
+  let a = S.troops[from] - 1, d = S.troops[to];
+  if (a < 1) return false;
+  while (a > 0 && d > 0) {
+    if (S.rand() < a / (a + d * DEF_EDGE)) d--; else a--;
+  }
+  const A = armies.byKey.get(atkArmy).name, D = armies.byKey.get(defArmy).name;
+  const name = `${towns[to].county}${towns[to].name}`;
+  if (d === 0 && a > 0) {
+    S.owner[to] = atkArmy; S.troops[to] = a; S.troops[from] = 1;
+    log(`${A} 攻下 ${name}（剩 ${a} 兵）。`, atkArmy === S.player || defArmy === S.player);
+    return true;
+  }
+  S.troops[from] = 1; S.troops[to] = d;
+  log(`${A} 進攻 ${name} 失利（守軍剩 ${d}）。`, atkArmy === S.player || defArmy === S.player);
+  return false;
+}
+
+function aiTurn(k, attacks = AI_ATTACKS) {
+  reinforce(k);
+  for (let n = 0; n < attacks; n++) {
+    let best = null;
+    for (const t of owned(k)) {
+      if (S.troops[t.i] < 2) continue;
+      for (const u of enemyAdj(t)) {
+        const margin = S.troops[t.i] - 1 - S.troops[u] * DEF_EDGE;
+        if (margin > 0 && (!best || margin > best[2])) best = [t.i, u, margin];
+      }
+    }
+    if (!best) break;
+    battle(best[0], best[1]);
+  }
+}
+
+function checkOver() {
+  const counts = new Map();
+  for (const t of play) counts.set(S.owner[t.i], (counts.get(S.owner[t.i]) || 0) + 1);
+  const mine = counts.get(S.player) || 0;
+  if (!mine) return (S.over = { win: false, text: "敗北：失去所有區。" });
+  if (mine === play.length) return (S.over = { win: true, text: `勝利：第 ${S.turn} 回合統一全部 ${play.length} 區！` });
+  if (S.turn > MAX_TURNS) {
+    const rank = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+    const pos = rank.findIndex(([k]) => k === S.player) + 1;
+    return (S.over = { win: pos === 1, text: `第 ${MAX_TURNS} 回合結束：你占 ${mine} 區，排名第 ${pos}。${pos === 1 ? "勝利！" : "未能第一。"}` });
+  }
+  return null;
+}
+
+function endTurn() {
+  if (S.over) return;
+  selected = null;
+  const order = armies.list.map((a) => a.key).filter((k) => k !== S.player && owned(k).length);
+  for (let x = order.length - 1; x > 0; x--) { const y = Math.floor(S.rand() * (x + 1)); [order[x], order[y]] = [order[y], order[x]]; }
+  for (const k of order) { aiTurn(k); if (!owned(S.player).length) break; }
+  S.turn++;
+  if (!checkOver()) {
+    log(`第 ${S.turn} 回合開始。`, true);
+    reinforce(S.player);
+  } else log(S.over.text, true);
+  render();
+}
+
+function autoTurn() { // the computer plays your turn with the AI's rule (no attack limit beyond 12)
+  if (S.over) return;
+  for (let n = 0; n < 12; n++) {
+    const before = S.log.length;
+    aiAttackOnce(S.player);
+    if (S.log.length === before) break;
+  }
+  if (!checkOver()) endTurn(); else render();
+}
+function aiAttackOnce(k) {
+  let best = null;
+  for (const t of owned(k)) {
+    if (S.troops[t.i] < 2) continue;
+    for (const u of enemyAdj(t)) {
+      const m = S.troops[t.i] - 1 - S.troops[u] * DEF_EDGE;
+      if (m > 0 && (!best || m > best[2])) best = [t.i, u, m];
+    }
+  }
+  if (best) battle(best[0], best[1]);
+}
+async function autoToEnd() {
+  while (!S.over) { autoTurn(); await new Promise((r) => setTimeout(r, 0)); }
+}
+
+// --- map rendering ----------------------------------------------------------------------------------------------
+const canvas = $("#map");
+const ctx = canvas.getContext("2d");
+const cam = { x: 0, y: 0, s: 1 };
+let bounds = null;
+function fit() {
+  const r = canvas.getBoundingClientRect();
+  let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+  for (const t of play) for (const c of t.cells) {
+    if (t.county === "連江縣" || t.county === "金門縣") continue; // frame the main island; the islets are a pan away
+    x0 = Math.min(x0, g.cx(c)); x1 = Math.max(x1, g.cx(c)); y0 = Math.min(y0, g.cy(c)); y1 = Math.max(y1, g.cy(c));
+  }
+  bounds = { x0, y0, x1, y1 };
+  cam.s = Math.min((r.width - 40) / (x1 - x0 + 8), (r.height - 40) / (y1 - y0 + 8));
+  cam.x = (x0 + x1) / 2; cam.y = (y0 + y1) / 2;
+}
+const toScreen = (x, y, r) => [(x - cam.x) * cam.s + r.width / 2, (y - cam.y) * cam.s + r.height / 2];
+const toWorld = (sx, sy, r) => [(sx - r.width / 2) / cam.s + cam.x, (sy - r.height / 2) / cam.s + cam.y];
+
+function hexPath(p, cx, cy, k = 1.03) {
+  g.corners.forEach(([x, y], q) => (q ? p.lineTo(cx + x * k, cy + y * k) : p.moveTo(cx + x * k, cy + y * k)));
+  p.closePath();
+}
+// static geometry: edges between towns and between counties
+const townEdge = new Path2D(), countyEdge = new Path2D();
+for (let c = 0; c < g.size; c++) {
+  const a = county[c];
+  if (a < 0) continue;
+  for (let d = 0; d < 6; d++) {
+    const j = g.neighbour(c, d);
+    if (j < c || j < 0 || county[j] < 0 || county[j] === a) continue;
+    const mx = (g.cx(c) + g.cx(j)) / 2, my = (g.cy(c) + g.cy(j)) / 2;
+    const cs = g.corners.map(([x, y]) => [g.cx(c) + x, g.cy(c) + y]).sort((p, q) => Math.hypot(p[0] - mx, p[1] - my) - Math.hypot(q[0] - mx, q[1] - my));
+    const p = world.owner[c] === world.owner[j] ? townEdge : countyEdge;
+    p.moveTo(cs[0][0], cs[0][1]); p.lineTo(cs[1][0], cs[1][1]);
+  }
+}
+
+function draw() {
+  const r = canvas.getBoundingClientRect();
+  const dpr = devicePixelRatio || 1;
+  if (canvas.width !== Math.round(r.width * dpr)) { canvas.width = Math.round(r.width * dpr); canvas.height = Math.round(r.height * dpr); }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = "#13283b"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(dpr * cam.s, 0, 0, dpr * cam.s, dpr * (r.width / 2 - cam.x * cam.s), dpr * (r.height / 2 - cam.y * cam.s));
+  // land of other areas (Fujian) as faint context
+  ctx.fillStyle = "#26303a";
+  const fp = new Path2D();
+  for (let c = 0; c < g.size; c++) if (world.owner[c] === -2) hexPath(fp, g.cx(c), g.cy(c));
+  ctx.fill(fp);
+  const targets = selected != null ? new Set(enemyAdj(towns[selected])) : new Set();
+  const byColor = new Map();
+  for (const t of play) {
+    const col = armies.byKey.get(S.owner[t.i]).color;
+    if (!byColor.has(col)) byColor.set(col, new Path2D());
+    for (const c of t.cells) hexPath(byColor.get(col), g.cx(c), g.cy(c));
+  }
+  for (const [col, p] of byColor) { ctx.fillStyle = col; ctx.fill(p); }
+  // player's land: light wash; targets: hatch-like glow
+  const hp = new Path2D(), tp = new Path2D();
+  for (const t of play) {
+    if (S.owner[t.i] === S.player) for (const c of t.cells) hexPath(hp, g.cx(c), g.cy(c), 1);
+    if (targets.has(t.i)) for (const c of t.cells) hexPath(tp, g.cx(c), g.cy(c), 1);
+  }
+  ctx.fillStyle = "rgba(255,255,255,0.16)"; ctx.fill(hp);
+  ctx.fillStyle = "rgba(224,122,106,0.45)"; ctx.fill(tp);
+  ctx.lineCap = "round"; ctx.lineJoin = "round";
+  ctx.strokeStyle = "rgba(10,12,16,0.55)"; ctx.lineWidth = 1.1 / cam.s; ctx.stroke(townEdge);
+  ctx.strokeStyle = "rgba(10,12,16,0.9)"; ctx.lineWidth = 2.4 / cam.s; ctx.stroke(countyEdge);
+  // sea routes
+  ctx.setLineDash([4 / cam.s, 4 / cam.s]); ctx.strokeStyle = "rgba(200,220,240,0.45)"; ctx.lineWidth = 1.2 / cam.s;
+  ctx.beginPath();
+  for (const [a, b] of seaLinks) { ctx.moveTo(towns[a].ax, towns[a].ay); ctx.lineTo(towns[b].ax, towns[b].ay); }
+  ctx.stroke(); ctx.setLineDash([]);
+  // outline of the selected origin
+  if (selected != null) {
+    const sp = new Path2D();
+    for (const c of towns[selected].cells) hexPath(sp, g.cx(c), g.cy(c), 1);
+    ctx.strokeStyle = "#ffe08a"; ctx.lineWidth = 3 / cam.s; ctx.stroke(sp);
+  }
+  // labels: troop counts (and names when zoomed in), biggest garrisons first, no overlaps
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const rpx = g.R * cam.s;
+  const named = rpx >= 9;
+  const placed = [];
+  const order = [...play].sort((a, b) => S.troops[b.i] - S.troops[a.i]);
+  ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.lineJoin = "round";
+  for (const t of order) {
+    const [sx, sy] = toScreen(t.ax, t.ay, r);
+    if (sx < -40 || sy < -20 || sx > r.width + 40 || sy > r.height + 20) continue;
+    const label = named ? `${t.name} ${S.troops[t.i]}` : String(S.troops[t.i]);
+    ctx.font = `600 ${named ? 12 : 11}px "PingFang TC","Noto Sans TC",sans-serif`;
+    const w = ctx.measureText(label).width + 6, h = 15;
+    const box = [sx - w / 2, sy - h / 2, sx + w / 2, sy + h / 2];
+    if (placed.some((b) => !(box[2] < b[0] || box[0] > b[2] || box[3] < b[1] || box[1] > b[3]))) continue;
+    placed.push(box);
+    ctx.lineWidth = 3; ctx.strokeStyle = "rgba(8,10,14,.85)"; ctx.fillStyle = S.owner[t.i] === S.player ? "#fff3c4" : "#f2f2f2";
+    ctx.strokeText(label, sx, sy); ctx.fillText(label, sx, sy);
+  }
+}
+let queued = false;
+const requestDraw = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; if (S) draw(); }); } };
+
+// --- input ------------------------------------------------------------------------------------------------------
+const pointers = new Map();
+let drag = null, pinch = null;
+canvas.addEventListener("pointerdown", (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) }; drag = null;
+  } else drag = { x: e.clientX, y: e.clientY, moved: false };
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (!pointers.has(e.pointerId)) return;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pinch && pointers.size >= 2) {
+    const [a, b] = [...pointers.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y);
+    zoomAt((a.x + b.x) / 2, (a.y + b.y) / 2, d / pinch.d); pinch.d = d;
+  } else if (drag) {
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (Math.abs(dx) + Math.abs(dy) > 4) drag.moved = true;
+    if (drag.moved) { cam.x -= dx / cam.s; cam.y -= dy / cam.s; drag.x = e.clientX; drag.y = e.clientY; requestDraw(); }
+  }
+});
+canvas.addEventListener("pointerup", (e) => {
+  pointers.delete(e.pointerId);
+  if (pointers.size < 2) pinch = null;
+  if (drag && !drag.moved) click(e.clientX, e.clientY);
+  drag = null;
+});
+canvas.addEventListener("wheel", (e) => { e.preventDefault(); zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.002)); }, { passive: false });
+function zoomAt(sx, sy, f) {
+  const r = canvas.getBoundingClientRect();
+  const [wx, wy] = toWorld(sx - r.left, sy - r.top, r);
+  cam.s = Math.min(60, Math.max(0.5, cam.s * f));
+  cam.x = wx - (sx - r.left - r.width / 2) / cam.s; cam.y = wy - (sy - r.top - r.height / 2) / cam.s;
+  requestDraw();
+}
+function townAt(sx, sy) {
+  const r = canvas.getBoundingClientRect();
+  const [x, y] = toWorld(sx - r.left, sy - r.top, r);
+  const c = g.cellAt(x, y);
+  return c >= 0 && county[c] >= 0 ? county[c] : null;
+}
+function click(sx, sy) {
+  if (!S || S.over) return;
+  const t = townAt(sx, sy);
+  if (t == null) { selected = null; render(); return; }
+  inspect = t;
+  if (selected != null && t !== selected && S.owner[t] !== S.player && towns[selected].adj.has(t)) {
+    battle(selected, t);
+    if (S.troops[selected] < 2) selected = S.owner[t] === S.player && S.troops[t] >= 2 ? t : null;
+    if (checkOver()) log(S.over.text, true);
+  } else if (S.owner[t] === S.player && S.troops[t] >= 2 && enemyAdj(towns[t]).length) selected = t;
+  else if (S.owner[t] === S.player) selected = null;
+  render();
+}
+
+// --- side panel -------------------------------------------------------------------------------------------------
+const side = $("#side");
+function render() {
+  if (!S) return renderSetup();
+  const me = armies.byKey.get(S.player);
+  const counts = new Map(), troops = new Map();
+  for (const t of play) { counts.set(S.owner[t.i], (counts.get(S.owner[t.i]) || 0) + 1); troops.set(S.owner[t.i], (troops.get(S.owner[t.i]) || 0) + S.troops[t.i]); }
+  const rank = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
+  const it = inspect != null ? towns[inspect] : null;
+  side.innerHTML = `
+    <div class="status">${S.over ? `<b>${esc(S.over.text)}</b>` : `第 <b>${S.turn}</b> / ${MAX_TURNS} 回合 · 你是 <span class="sw" style="background:${me.color}"></span><b>${esc(me.name)}</b>`}<br>
+      占 ${counts.get(S.player) || 0} / ${play.length} 區 · 兵力 ${fmt(troops.get(S.player) || 0)}
+      ${S.over ? "" : `<br>${selected != null ? `出發地：<b>${esc(towns[selected].name)}</b>（${S.troops[selected]} 兵），點紅色相鄰區進攻。` : "點自己兵力 ≥ 2 的前線區選出發地。"}`}</div>
+    <div class="btns">
+      <button class="primary" id="end" ${S.over ? "disabled" : ""}>結束回合</button>
+      <button id="auto" ${S.over ? "disabled" : ""}>電腦代打一回合</button>
+      <button id="autoall" ${S.over ? "disabled" : ""}>自動打完</button>
+      <button id="restart">重新開始</button>
+    </div>
+    <h2>勢力排行</h2>
+    <table><tr><th>軍</th><th class="n">區</th><th class="n">兵力</th></tr>
+      ${rank.map(([k, n]) => { const a = armies.byKey.get(k); return `<tr><td><span class="sw" style="background:${a.color}"></span>${esc(a.name)}</td><td class="n">${n}</td><td class="n">${fmt(troops.get(k))}</td></tr>`; }).join("")}</table>
+    ${it ? townInfo(it) : `<h2>區資料</h2><p style="color:var(--dim)">點地圖上的區看它的開票結果。</p>`}
+    <h2>戰報</h2><div id="log">${S.log.slice(0, 60).map((l) => `<div class="${l.me ? "me" : ""}">${esc(l.text)}</div>`).join("")}</div>
+    <p style="font-size:11px;color:var(--dim)">初始版圖與兵力依中選會 2026-11-28 開票結果（兵力＝得票 ÷ 1,000），純屬遊戲。</p>`;
+  $("#end").onclick = endTurn;
+  $("#auto").onclick = autoTurn;
+  $("#autoall").onclick = autoToEnd;
+  $("#restart").onclick = () => { S = null; render(); };
+  requestDraw();
+  const b = $("#banner");
+  b.hidden = !S.over; if (S.over) b.textContent = S.over.text;
+}
+function townInfo(t) {
+  const e = t.e;
+  const owner = t.cells.length ? armies.byKey.get(S.owner[t.i]) : null;
+  return `<h2>${esc(t.county)}${esc(t.name)}</h2>
+    ${owner ? `<div class="row"><span>目前</span><span><span class="sw" style="background:${owner.color}"></span>${esc(owner.name)} · ${S.troops[t.i]} 兵</span></div>` : ""}
+    <div class="row"><span>${e.subject === "C1" ? "直轄市長" : "縣市長"}選舉 有效票合計</span><span>${fmt(e.total)}</span></div>
+    <table><tr><th>號</th><th>候選人</th><th>政黨</th><th class="n">得票</th></tr>
+      ${e.cands.map((c) => `<tr${c.no === e.winner ? ' style="font-weight:700"' : ""}><td>${c.no}</td><td>${esc(c.name)}</td><td>${esc(c.party === "無黨籍及未經政黨推薦" ? "無黨籍" : c.party)}</td><td class="n">${fmt(c.votes)}</td></tr>`).join("")}</table>
+    <p style="font-size:11px;color:var(--dim)">來源：中選會選舉資料庫，${esc(election.vote_date)} 開票結果。</p>`;
+}
+function renderSetup() {
+  side.innerHTML = `
+    <h2>選一支軍隊</h2>
+    <p style="color:var(--dim);font-size:13px">每個鄉鎮市區歸給該區市長／縣市長得票最多的候選人，兵力＝得票 ÷ 1,000。依中選會開票結果劃分，純屬遊戲。</p>
+    <div class="seg"><button data-m="cand" class="${mode === "cand" ? "on" : ""}">依候選人</button><button data-m="party" class="${mode === "party" ? "on" : ""}">依政黨合併</button></div>
+    <div class="armies">${armies.list.map((a) => `<button class="army ${a.key === chosen ? "sel" : ""}" data-k="${esc(a.key)}">
+      <span class="sw" style="background:${a.color}"></span><span>${esc(a.name)}<small>${esc(a.sub)}</small></span><span>${a.towns} 區</span></button>`).join("")}</div>
+    <div class="btns"><button class="primary" id="start">開始（${esc(armies.byKey.get(chosen).name)}）</button></div>
+    <p style="font-size:12px;color:var(--dim)">顏色使用與政黨慣用色無關的中性配色，相鄰的軍不同色；規則見「遊戲說明」。</p>`;
+  side.querySelectorAll("[data-m]").forEach((b) => (b.onclick = () => { mode = b.dataset.m; armies = buildArmies(mode); chosen = armies.list[0].key; preview(); }));
+  side.querySelectorAll("[data-k]").forEach((b) => (b.onclick = () => { chosen = b.dataset.k; preview(); }));
+  $("#start").onclick = () => newGame();
+  preview(false);
+}
+function preview(rerender = true) {
+  // the map shows the starting armies before the game starts
+  const keep = S;
+  S = { player: chosen, owner: [], troops: [], log: [] };
+  for (const t of play) { S.owner[t.i] = t.startArmy; S.troops[t.i] = t.startTroops; }
+  draw();
+  S = keep;
+  if (rerender) renderSetup();
+}
+
+$("#btn-help").onclick = () => ($("#help").hidden = false);
+$("#help-close").onclick = () => ($("#help").hidden = true);
+$("#help").onclick = (e) => { if (e.target.id === "help") $("#help").hidden = true; };
+addEventListener("resize", () => { if (S) requestDraw(); else preview(false); });
+fit();
+render();
+// for tests: window.__game
+window.__game = { get state() { return S; }, newGame, endTurn, autoTurn, autoToEnd, choose: (k, m) => { if (m && m !== mode) { mode = m; armies = buildArmies(mode); } chosen = k; },
+  armies: () => armies.list, play,
+  focus(i, scale = 14) { cam.x = towns[i].ax; cam.y = towns[i].ay; cam.s = scale; requestDraw(); },
+  screenOf(i) { const r = canvas.getBoundingClientRect(); const [x, y] = toScreen(towns[i].ax, towns[i].ay, r); return [x + r.left, y + r.top]; } };
