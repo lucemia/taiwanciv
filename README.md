@@ -1,5 +1,7 @@
 # taiwanciv：用文明的語彙看臺灣的真實資料
 
+**▶ 線上玩：[地圖 Atlas](https://lucemia.github.io/taiwanciv/) ・ [選戰兵棋](https://lucemia.github.io/taiwanciv/game.html)**（手機也可以）
+
 把臺灣 22 縣市、368 鄉鎮市區的政府開放資料，畫成策略遊戲式的六角格地圖：人口、所得、產業、土地覆蓋都能用「透鏡」上色，
 點城市看 City View（產業區 District、勞動力），放大到鄉鎮市區看區界、區名與各區數值。
 
@@ -99,5 +101,5 @@ itself built on Andrej Karpathy's [usaciv](https://karpathy.ai/usaciv) (both MIT
 registration population, Oct 2026), Fiscal Information Agency (income-tax income by township, tax year 2023), DGBAS
 (2021 Industry and Service Census; county unemployment 2025), all under the Open Government Data License v1.0;
 Esri/Impact Observatory/Microsoft Sentinel-2 land cover (CC BY 4.0); NOAA ETOPO1 and Natural Earth (public domain).
-Note that **Gold is census gross output, not GDP**, and worker yields are counted by workplace. Run it with
-`python3 -m http.server 8766 -d web`. The code is MIT; the data stays under its sources' licences.
+Note that **Gold is census gross output, not GDP**, and worker yields are counted by workplace. Play it at <https://lucemia.github.io/taiwanciv/> (atlas) and
+<https://lucemia.github.io/taiwanciv/game.html> (the election war game), or run it with `python3 -m http.server 8766 -d web`. The code is MIT; the data stays under its sources' licences.

@@ -14,13 +14,18 @@
        No canonical link here: this one file serves every view, so app/home.js gives each view its own (og:url for the
        world map, ?country=<id> for an edition), and the build writes robots.txt and sitemap.xml from og:url too. -->
   <meta property="og:type" content="website">
-  <meta property="og:site_name" content="EarthCiv">
+  <meta property="og:site_name" content="taiwanciv">
+  <meta property="og:url" content="https://lucemia.github.io/taiwanciv/">
+  <meta property="og:image" content="https://lucemia.github.io/taiwanciv/og/atlas.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
   <meta property="og:title" content="taiwanciv — 用文明的語彙看臺灣的真實資料">
   <meta property="og:description" content="把臺灣 22 縣市、368 鄉鎮市區的公開資料畫成策略遊戲式的六角格地圖。">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="taiwanciv — 用文明的語彙看臺灣的真實資料">
   <meta name="twitter:description" content="把臺灣 22 縣市、368 鄉鎮市區的公開資料畫成策略遊戲式的六角格地圖。">
-  <link rel="stylesheet" href="css/style.css?v=20261201a">
+  <meta name="twitter:image" content="https://lucemia.github.io/taiwanciv/og/atlas.jpg">
+  <link rel="stylesheet" href="css/style.css?v=20261201b">
   <script type="module" src="js/i18n-zh.js"></script>
 </head>
 <body>
@@ -40,6 +45,7 @@
       <button type="button" class="icon-btn search-close" aria-label="Close search"></button>
     </div>
     <div id="turn" class="turn"></div>
+    <a id="btn-game-m" class="btn tb-game-m" href="game.html" title="選戰兵棋：依中選會開票結果劃分軍力的小遊戲（純屬遊戲）">選戰兵棋</a>
     <button id="btn-menu" class="btn btn-icon tb-menu-btn" type="button" aria-label="Menu: Advisors, Share, Help, Almanac"
       aria-haspopup="true" aria-expanded="false" aria-controls="tb-buttons"></button>
     <div class="tb-buttons" id="tb-buttons">

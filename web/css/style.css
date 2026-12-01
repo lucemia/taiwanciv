@@ -115,7 +115,7 @@ svg.icon { display: inline-block; flex: none; }
 .search-kbd { position: absolute; right: 7px; top: 50%; transform: translateY(-50%); pointer-events: none; }
 #search-input:focus ~ .search-kbd { display: none; }
 /* Phone-only top-bar controls (see "phones" below): the search field's close button and the menu button. */
-.search-close, .tb-menu-btn, .lbl-menu { display: none; }
+.search-close, .tb-menu-btn, .lbl-menu, .tb-game-m { display: none; }
 kbd {
   display: inline-block; min-width: 18px; padding: 0 5px; border-radius: 3px; font: 11px/16px var(--sans); text-align: center;
   color: var(--gold-bright); background: rgba(255,235,190,.08); border: 1px solid rgba(201,164,92,.5); border-bottom-width: 2px;
@@ -598,6 +598,8 @@ body.panel-open #lens-area { right: calc(394px + var(--dock-right, 0px)); }
   .search:focus-within #search-input::placeholder { color: rgba(185,171,136,.8); }
   .search:focus-within .search-close { display: grid; position: absolute; right: 4px; top: 50%; transform: translateY(-50%); width: 30px; height: 30px; }
 
+  /* Phones: the game keeps a button of its own beside the menu, so it is one tap away. */
+  .tb-game-m { order: 3; display: inline-grid; place-items: center; height: 34px; padding: 0 10px; border-radius: 6px; font-size: 13px; white-space: nowrap; text-decoration: none; }
   /* The menu: the top-bar buttons as a list under the first row. */
   .tb-menu-btn { order: 3; display: inline-grid; place-items: center; width: 34px; height: 34px; padding: 0; border-radius: 6px; }
   .tb-buttons { display: none; }
