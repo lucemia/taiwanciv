@@ -347,11 +347,43 @@ function apply(ev) {
   if (ev.log) { V.log.unshift(ev.log); if (V.log.length > 200) V.log.pop(); }
 }
 
-const onScreen = (i) => {
-  const r = canvas.getBoundingClientRect();
-  const [x, y] = toScreen(towns[i].ax, towns[i].ay, r);
-  return x > -30 && y > -30 && x < r.width + 30 && y < r.height + 30;
-};
+// Where on screen to draw a town's numbers, arrows and floating texts. Its centre cell when that is in view; zoomed
+// in or panned so the centre is off screen, the town's visible cell nearest to it; [x, y, visible].
+const EDGE = 22;
+let spotKey = "";
+const spotCache = new Map();
+function spot(i, r) {
+  const key = `${cam.x},${cam.y},${cam.s},${r.width},${r.height}`;
+  if (key !== spotKey) { spotKey = key; spotCache.clear(); }
+  let p = spotCache.get(i);
+  if (p) return p;
+  const t = towns[i];
+  const inside = (x, y) => x >= EDGE && y >= EDGE && x <= r.width - EDGE && y <= r.height - EDGE;
+  const [ax, ay] = toScreen(t.ax, t.ay, r);
+  const qx = Math.min(r.width - EDGE, Math.max(EDGE, ax)), qy = Math.min(r.height - EDGE, Math.max(EDGE, ay));
+  if (inside(ax, ay)) p = [ax, ay, true];
+  else {
+    const [bx0, by0] = toScreen(t.x0, t.y0, r), [bx1, by1] = toScreen(t.x1, t.y1, r);
+    if (bx1 < 0 || by1 < 0 || bx0 > r.width || by0 > r.height) p = [qx, qy, false];
+    else {
+      let bd = Infinity;
+      for (const c of t.cells) {
+        const [x, y] = toScreen(g.cx(c), g.cy(c), r);
+        if (!inside(x, y)) continue;
+        const d = (x - qx) ** 2 + (y - qy) ** 2;
+        if (d < bd) { bd = d; p = [x, y, true]; }
+      }
+      if (!p) { // zoomed in so far that no cell centre is in view: use the edge point if the town is under it
+        const [wx, wy] = toWorld(qx, qy, r);
+        const c = g.cellAt(wx, wy);
+        p = [qx, qy, c >= 0 && county[c] === i];
+      }
+    }
+  }
+  spotCache.set(i, p);
+  return p;
+}
+const onScreen = (i) => spot(i, canvas.getBoundingClientRect())[2];
 // A computer phase can hold 100+ attacks: it is squeezed to about 30 s at 正常 (60 s 慢, 12 s 快) however many there are.
 let phaseK = null;
 function budget() {
@@ -427,7 +459,15 @@ function hexPath(p, cx, cy, k = 1.03) {
   p.closePath();
 }
 // static geometry, built once: each town's cells, the foreign coast, edges between towns and between counties
-for (const t of play) { t.path = new Path2D(); for (const c of t.cells) hexPath(t.path, g.cx(c), g.cy(c)); }
+for (const t of play) {
+  t.path = new Path2D();
+  t.x0 = t.y0 = Infinity; t.x1 = t.y1 = -Infinity;
+  for (const c of t.cells) {
+    hexPath(t.path, g.cx(c), g.cy(c));
+    t.x0 = Math.min(t.x0, g.cx(c) - g.R); t.x1 = Math.max(t.x1, g.cx(c) + g.R);
+    t.y0 = Math.min(t.y0, g.cy(c) - g.R); t.y1 = Math.max(t.y1, g.cy(c) + g.R);
+  }
+}
 const foreign = new Path2D();
 for (let c = 0; c < g.size; c++) if (world.owner[c] === -2) hexPath(foreign, g.cx(c), g.cy(c));
 const townEdge = new Path2D(), countyEdge = new Path2D();
@@ -460,8 +500,8 @@ function townFill(t, now) {
   return `rgb(${base.map((v) => Math.round(v + (255 - v) * w)).join(",")})`;
 }
 function curve(f, r) { // screen-space quadratic arc from the origin anchor to the target anchor
-  let [x0, y0] = toScreen(towns[f.from].ax, towns[f.from].ay, r);
-  const [x2, y2] = toScreen(towns[f.to].ax, towns[f.to].ay, r);
+  let [x0, y0] = spot(f.from, r);
+  const [x2, y2] = spot(f.to, r);
   let len = Math.hypot(x2 - x0, y2 - y0) || 1;
   if (len < 56) { // zoomed out, neighbours are a few px apart: start the arrow further back so it stays readable
     const u = 56 / len;
@@ -535,6 +575,7 @@ function draw(now = performance.now()) {
   // battles reserve their room first
   const arts = [];
   for (const f of fights) {
+    if (!spot(f.from, r)[2] && !spot(f.to, r)[2]) continue; // both towns out of view
     const c = curve(f, r);
     const [tx, ty] = c.at(1);
     placed.push([tx - 18, ty - 13, tx + 18, ty + 13]);
@@ -543,8 +584,8 @@ function draw(now = performance.now()) {
   const order = [...play].sort((a, b) => (V.owner[b.i] === V.player) - (V.owner[a.i] === V.player) || V.troops[b.i] - V.troops[a.i]);
   for (const t of order) {
     if (busy.has(t.i)) continue;
-    const [sx, sy] = toScreen(t.ax, t.ay, r);
-    if (sx < -40 || sy < -20 || sx > r.width + 40 || sy > r.height + 20) continue;
+    const [sx, sy, vis] = spot(t.i, r);
+    if (!vis) continue;
     const label = named ? `${t.name} ${V.troops[t.i]}` : String(V.troops[t.i]);
     const pt = pops.get(t.i);
     let sz = size + (named ? 1 : 0);
@@ -561,7 +602,8 @@ function draw(now = performance.now()) {
   for (let q = floats.length - 1; q >= 0; q--) {
     const fl = floats[q], p = (now - fl.t0) / fl.dur;
     if (p >= 1) { floats.splice(q, 1); continue; }
-    const [sx, sy] = toScreen(towns[fl.i].ax, towns[fl.i].ay, r);
+    const [sx, sy, vis] = spot(fl.i, r);
+    if (!vis) continue;
     const y = sy - 14 - 26 * ease(Math.min(1, p * 1.6));
     ctx.globalAlpha = p < 0.7 ? 1 : 1 - (p - 0.7) / 0.3;
     if (fl.box) pill(fl.text, sx, y, "rgba(12,16,22,.92)", fl.color, fl.size, fl.color);
@@ -579,13 +621,14 @@ function drawFight(f, c, now) {
   ctx.globalAlpha = fade;
   // arrow: dark casing, army colour, head at the target
   const steps = 18, end = Math.max(0.05, grow);
+  const tip = 1 - Math.min(0.08, 22 / c.len); // the head stops just short of the defenders' number
   ctx.beginPath();
-  for (let s = 0; s <= steps; s++) { const [x, y] = c.at((s / steps) * end * 0.92); s ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
+  for (let s = 0; s <= steps; s++) { const [x, y] = c.at((s / steps) * end * tip); s ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
   ctx.lineCap = "round";
   ctx.lineWidth = 7; ctx.strokeStyle = "rgba(8,10,14,.85)"; ctx.stroke();
   ctx.lineWidth = 4; ctx.strokeStyle = f.color; ctx.stroke();
   if (grow > 0.5) {
-    const [hx, hy] = c.at(0.92), [bx, by] = c.at(0.84);
+    const [hx, hy] = c.at(end * tip), [bx, by] = c.at(Math.max(0, end * tip - 0.04));
     const ang = Math.atan2(hy - by, hx - bx);
     ctx.beginPath();
     ctx.moveTo(hx + Math.cos(ang) * 9, hy + Math.sin(ang) * 9);
@@ -813,5 +856,13 @@ window.__game = { get state() { return S; }, get view() { return V; }, newGame, 
   get busy() { return !!playing; },
   setSpeed(s) { speed = s; },
   fit() { fit(); requestDraw(); },
+  get cam() { return { ...cam }; },
+  focusEdge(a, b, scale) { // centre on the border between two neighbouring towns
+    for (const c of towns[a].cells) for (let d = 0; d < 6; d++) {
+      const j = g.neighbour(c, d);
+      if (j >= 0 && county[j] === b) { cam.x = (g.cx(c) + g.cx(j)) / 2; cam.y = (g.cy(c) + g.cy(j)) / 2; cam.s = scale; requestDraw(); return true; }
+    }
+    return false;
+  },
   focus(i, scale = 14) { cam.x = towns[i].ax; cam.y = towns[i].ay; cam.s = scale; requestDraw(); },
-  screenOf(i) { const r = canvas.getBoundingClientRect(); const [x, y] = toScreen(towns[i].ax, towns[i].ay, r); return [x + r.left, y + r.top]; } };
+  screenOf(i) { const r = canvas.getBoundingClientRect(); const [x, y] = spot(i, r); return [x + r.left, y + r.top]; } };
