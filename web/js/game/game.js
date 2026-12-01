@@ -751,7 +751,7 @@ function showAct() {
   actbar.hidden = false;
   const busyNow = !!playing;
   let html;
-  if (S.over && !busyNow) html = `<b>${esc(S.over.text)}</b>`;
+  if (S.over && !busyNow) { actbar.hidden = true; return; } // the result banner says it
   else if (busyNow && act && !act.mine) html = `電腦回合 <span class="sw" style="background:${armyColor(act.army)}"></span><b>${esc(armyName(act.army))}</b> 行動中${act.n ? `（${act.n}/${act.of}）` : ""}`;
   else if (busyNow) html = `<span class="sw" style="background:${armyColor(S.player)}"></span><b>你</b>（${esc(armyName(S.player))}）`;
   else html = `<span class="sw" style="background:${armyColor(S.player)}"></span>你的回合：點自己的區，再點相鄰敵區進攻`;
