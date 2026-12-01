@@ -1,0 +1,11 @@
+{
+ "contract": 3,
+ "default": "tw",
+ "editions": [
+  {
+   "id": "tw",
+   "name": "臺灣 Taiwan",
+   "emblem": "🇹🇼"
+  }
+ ]
+}

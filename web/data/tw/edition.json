@@ -1,0 +1,78 @@
+{
+ "contract": 3,
+ "id": "tw",
+ "name": "臺灣 Taiwan",
+ "emblem": "🇹🇼",
+ "title": "taiwanciv — 用文明的語彙看臺灣的真實資料",
+ "description": "把臺灣 22 縣市、368 鄉鎮市區的公開資料畫成策略遊戲式的六角格地圖。",
+ "map_label": "臺灣六角格地圖",
+ "nation": {
+  "vs": "全國",
+  "code": "TW",
+  "short": "全國",
+  "the": "全國",
+  "in": "全國",
+  "poss": "全國",
+  "the_poss": "全國",
+  "adj": "全國"
+ },
+ "currency": {
+  "code": "TWD",
+  "symbol": "NT$",
+  "words": "新臺幣"
+ },
+ "label_years": true,
+ "terms": {
+  "region": {
+   "one": "縣市",
+   "many": "縣市",
+   "short": "縣市",
+   "column": "縣市",
+   "short_many": "縣市"
+  },
+  "division": {
+   "one": "鄉鎮市區",
+   "many": "鄉鎮市區",
+   "One": "鄉鎮市區",
+   "Many": "鄉鎮市區",
+   "short_many": "鄉鎮市區"
+  },
+  "area": {
+   "one": "城市",
+   "many": "城市",
+   "areas": "城市與市鎮",
+   "metro": "城市",
+   "micro": "市鎮",
+   "ranked": "城市與市鎮",
+   "metro_long": "城市（人口 50 萬以上）",
+   "micro_long": "市鎮（人口未滿 50 萬）",
+   "both": "城市與市鎮"
+  }
+ },
+ "files": [
+  "world",
+  "cities",
+  "nation",
+  "states",
+  "lenses",
+  "sources",
+  "counties",
+  "districts"
+ ],
+ "text": "text.json",
+ "view": {
+  "banner_floor_scale": 0.02,
+  "emblem_color": "#1f4e9c"
+ },
+ "sources": {
+  "roles": {
+   "population": "moi_population",
+   "growth": "moi_population",
+   "areas": "moi_boundaries",
+   "cover": "esri_cover",
+   "gdp": "dgbas_census",
+   "metro_gdp": "dgbas_census",
+   "unemployment": "dgbas_unemployment"
+  }
+ }
+}
