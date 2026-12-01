@@ -109,24 +109,37 @@ function buildArmies(mode) {
 }
 
 // --- game state -------------------------------------------------------------------------------------------------
+// The rules run instantly on S. Every change also goes into an event queue (Q); the map draws V, a copy that trails S
+// and catches up event by event while the animations play. With "略過" (or 自動打完) the queue is applied at once.
 let mode = "cand";
 let armies = buildArmies(mode);
 let S = null; // {player, owner[], troops[], turn, rand, seed, over, log[]}
+let V = null; // what the map shows: {player, owner[], troops[], log[]}
 let chosen = armies.list[0].key;
 let selected = null; // town index chosen as attack origin
 let inspect = null; // town index shown in the panel
 
 function newGame(seed = Math.floor(Math.random() * 1e6)) {
+  Q.length = 0; fights.clear(); gen++;
   S = { player: chosen, owner: [], troops: [], turn: 1, seed, rand: rng(seed), over: null, log: [], alive: null };
   for (const t of play) { S.owner[t.i] = t.startArmy; S.troops[t.i] = t.startTroops; }
+  V = { player: S.player, owner: [...S.owner], troops: [...S.troops], log: [] };
   selected = null;
-  log(`第 1 回合開始。你是 ${armies.byKey.get(S.player).name}（種子 ${seed}）。`, true);
+  emit({ type: "turn", army: S.player, mine: true, log: log(`第 1 回合開始。你是 ${armyName(S.player)}（種子 ${seed}）。`, true) });
   reinforce(S.player);
   render();
+  return kick();
 }
+const armyName = (k) => armies.byKey.get(k).name;
+const armyColor = (k) => armies.byKey.get(k).color;
+const townName = (i) => `${towns[i].county}${towns[i].name}`;
 const owned = (k) => play.filter((t) => S.owner[t.i] === k);
 const enemyAdj = (t) => [...t.adj].filter((u) => S.owner[u] !== S.owner[t.i] && towns[u].cells.length);
-function log(text, me = false) { S.log.unshift({ text, me }); if (S.log.length > 200) S.log.pop(); }
+function log(text, me = false, at = []) {
+  const e = { text, me, at, turn: S.turn };
+  S.log.unshift(e); if (S.log.length > 200) S.log.pop();
+  return e;
+}
 
 function reinforce(k) {
   const mine = owned(k);
@@ -135,8 +148,12 @@ function reinforce(k) {
   const front = mine.filter((t) => enemyAdj(t).length);
   const tgt = front.length ? front : mine;
   tgt.sort((a, b) => S.troops[a.i] - S.troops[b.i]);
-  for (let x = 0; x < n; x++) S.troops[tgt[x % tgt.length].i]++;
-  if (k === S.player) log(`增援 ${n} 兵，分到 ${tgt.length} 個前線區。`, true);
+  const add = new Map();
+  for (let x = 0; x < n; x++) { const i = tgt[x % tgt.length].i; S.troops[i]++; add.set(i, (add.get(i) || 0) + 1); }
+  const adds = [...add].map(([i, m]) => [i, m, S.troops[i]]);
+  const me = k === S.player;
+  emit({ type: "reinforce", army: k, mine: me, adds,
+    log: me ? log(`【你】增援 +${n} 兵，分到 ${adds.length} 個前線區（地圖上浮出 +N 的格子）。`, true, adds.map((a) => a[0])) : null });
   return n;
 }
 
@@ -144,32 +161,39 @@ function battle(from, to) {
   const atkArmy = S.owner[from], defArmy = S.owner[to];
   let a = S.troops[from] - 1, d = S.troops[to];
   if (a < 1) return false;
+  const a0 = a, d0 = d, rounds = [];
   while (a > 0 && d > 0) {
     if (S.rand() < a / (a + d * DEF_EDGE)) d--; else a--;
+    rounds.push([a, d]);
   }
-  const A = armies.byKey.get(atkArmy).name, D = armies.byKey.get(defArmy).name;
-  const name = `${towns[to].county}${towns[to].name}`;
-  if (d === 0 && a > 0) {
-    S.owner[to] = atkArmy; S.troops[to] = a; S.troops[from] = 1;
-    log(`${A} 攻下 ${name}（剩 ${a} 兵）。`, atkArmy === S.player || defArmy === S.player);
-    return true;
-  }
-  S.troops[from] = 1; S.troops[to] = d;
-  log(`${A} 進攻 ${name} 失利（守軍剩 ${d}）。`, atkArmy === S.player || defArmy === S.player);
-  return false;
+  const won = d === 0 && a > 0;
+  if (won) { S.owner[to] = atkArmy; S.troops[to] = a; } else S.troops[to] = d;
+  S.troops[from] = 1;
+  const who = atkArmy === S.player ? "【你】" : "【電腦】";
+  const fromName = towns[from].county === towns[to].county ? towns[from].name : townName(from);
+  const text = `${who}${armyName(atkArmy)} 從 ${fromName} 出兵 ${a0} 攻 ${townName(to)}（${armyName(defArmy)} ${d0} 兵）：` +
+    (won ? `攻下，進駐 ${a} 兵。` : `失利，守軍剩 ${d} 兵。`);
+  const me = atkArmy === S.player || defArmy === S.player;
+  emit({ type: "battle", from, to, atk: atkArmy, def: defArmy, a0, d0, rounds, won,
+    fin: { from: 1, to: S.troops[to], owner: S.owner[to] }, log: log(text, me, [from, to]) });
+  return won;
 }
 
+function bestAttack(k) {
+  let best = null;
+  for (const t of owned(k)) {
+    if (S.troops[t.i] < 2) continue;
+    for (const u of enemyAdj(t)) {
+      const m = S.troops[t.i] - 1 - S.troops[u] * DEF_EDGE;
+      if (m > 0 && (!best || m > best[2])) best = [t.i, u, m];
+    }
+  }
+  return best;
+}
 function aiTurn(k, attacks = AI_ATTACKS) {
   reinforce(k);
   for (let n = 0; n < attacks; n++) {
-    let best = null;
-    for (const t of owned(k)) {
-      if (S.troops[t.i] < 2) continue;
-      for (const u of enemyAdj(t)) {
-        const margin = S.troops[t.i] - 1 - S.troops[u] * DEF_EDGE;
-        if (margin > 0 && (!best || margin > best[2])) best = [t.i, u, margin];
-      }
-    }
+    const best = bestAttack(k);
     if (!best) break;
     battle(best[0], best[1]);
   }
@@ -190,48 +214,201 @@ function checkOver() {
 }
 
 function endTurn() {
-  if (S.over) return;
+  if (S.over) return kick();
   selected = null;
   const order = armies.list.map((a) => a.key).filter((k) => k !== S.player && owned(k).length);
   for (let x = order.length - 1; x > 0; x--) { const y = Math.floor(S.rand() * (x + 1)); [order[x], order[y]] = [order[y], order[x]]; }
-  for (const k of order) { aiTurn(k); if (!owned(S.player).length) break; }
+  order.forEach((k, n) => {
+    if (!owned(S.player).length || !owned(k).length) return;
+    emit({ type: "turn", army: k, mine: false, n: n + 1, of: order.length });
+    aiTurn(k);
+  });
   S.turn++;
   if (!checkOver()) {
-    log(`第 ${S.turn} 回合開始。`, true);
+    emit({ type: "turn", army: S.player, mine: true, log: log(`第 ${S.turn} 回合開始，輪到你。`, true) });
     reinforce(S.player);
-  } else log(S.over.text, true);
+  } else emit({ type: "log", log: log(S.over.text, true) });
+  return kick();
+}
+
+function autoTurn() { // the computer plays your turn with the AI's rule (at most 12 attacks), then ends it
+  if (S.over) return kick();
+  for (let n = 0; n < 12; n++) {
+    const best = bestAttack(S.player);
+    if (!best) break;
+    battle(best[0], best[1]);
+  }
+  if (!checkOver()) return endTurn();
+  emit({ type: "log", log: log(S.over.text, true) });
+  return kick();
+}
+let autoAll = false;
+async function autoToEnd() { // 自動打完: no animation, so a whole game takes a few seconds
+  autoAll = true; wakeAll();
+  try {
+    while (S && !S.over) { autoTurn(); await new Promise((r) => setTimeout(r, 0)); }
+    await kick();
+  } finally { autoAll = false; }
   render();
 }
 
-function autoTurn() { // the computer plays your turn with the AI's rule (no attack limit beyond 12)
-  if (S.over) return;
-  for (let n = 0; n < 12; n++) {
-    const before = S.log.length;
-    aiAttackOnce(S.player);
-    if (S.log.length === before) break;
+// --- event queue and animation ------------------------------------------------------------------------------------
+const SPEEDS = { slow: 2, normal: 1, fast: 0.4, skip: 0 };
+const SPEED_LABEL = { slow: "慢", normal: "正常", fast: "快", skip: "略過" };
+let speed = SPEEDS[localStorage.getItem("ew-speed")] != null ? localStorage.getItem("ew-speed") : "normal";
+const Q = [];
+let playing = null; // promise while the queue plays
+let rushing = false; // 跳過動畫 pressed: apply the rest of the queue now
+const fights = new Set(); // battles being drawn
+const floats = []; // rising texts: {i, text, color, t0, dur, size}
+const flashes = []; // town outlines that pulse: {at[], t0, dur, rgb, n}
+const recolor = new Map(); // town -> {from, to, t0, dur}: colour cross-fade after a capture
+const pops = new Map(); // town -> t0: troop number pops when it changes
+let act = null; // whose move the bar shows
+
+let gen = 0; // bumps on every new game, so a late animation of an old game changes nothing
+const emit = (ev) => { ev.gen = gen; Q.push(ev); };
+const skipping = () => rushing || autoAll || speed === "skip";
+const wakers = new Set();
+const wait = (ms) => (skipping() || ms <= 0 ? Promise.resolve() : new Promise((res) => {
+  const done = () => { clearTimeout(id); wakers.delete(done); res(); };
+  const id = setTimeout(done, ms);
+  wakers.add(done);
+}));
+function wakeAll() { for (const f of [...wakers]) f(); }
+
+function kick() {
+  if (!playing) {
+    playing = run().finally(() => {
+      playing = null; rushing = false; fights.clear();
+      act = S && !S.over ? { army: S.player, mine: true } : null;
+      showAct(); render();
+    });
+    showAct(); render();
   }
-  if (!checkOver()) endTurn(); else render();
+  loop();
+  return playing;
 }
-function aiAttackOnce(k) {
-  let best = null;
-  for (const t of owned(k)) {
-    if (S.troops[t.i] < 2) continue;
-    for (const u of enemyAdj(t)) {
-      const m = S.troops[t.i] - 1 - S.troops[u] * DEF_EDGE;
-      if (m > 0 && (!best || m > best[2])) best = [t.i, u, m];
+async function run() {
+  while (Q.length) {
+    if (skipping()) { while (Q.length) apply(Q.shift()); break; }
+    const ev = Q.shift();
+    if (ev.type === "turn" && !ev.mine) {
+      if (ev.n === 1 || phaseK == null) phaseK = budget();
+      await playArmy(ev);
+    } else if (ev.type === "turn") phaseK = null;
+    else { await animate(ev); apply(ev); }
+    renderLight();
+  }
+}
+// one computer army's move: its reinforcements, then its attacks; attacks that share no town overlap in time
+async function playArmy(turnEv) {
+  apply(turnEv);
+  const group = [];
+  while (Q.length && Q[0].type !== "turn" && !skipping()) group.push(Q.shift());
+  const busy = new Map(); // town -> promise of the battle using it
+  const jobs = [];
+  let lead = 0;
+  const g0 = performance.now();
+  for (const ev of group) {
+    const k = SPEEDS[speed] * (phaseK ?? 1);
+    if (ev.type !== "battle") {
+      if (ev.type === "reinforce") { // numbers go up at once; the +N floats while the attacks start
+        const t0 = performance.now();
+        for (const [i, n, fin] of ev.adds) {
+          V.troops[i] = fin; pops.set(i, t0);
+          if (onScreen(i)) floats.push({ i, text: `+${n}`, color: "#ffe08a", t0, dur: 900, size: 13 });
+        }
+        flashes.push({ at: ev.adds.map((a) => a[0]), t0, dur: Math.max(300, 600 * k), rgb: "255,224,138", n: 1 });
+        loop();
+      }
+      apply(ev); lead = 120 * k; continue;
     }
+    const deps = [busy.get(ev.from), busy.get(ev.to)].filter(Boolean);
+    const startAt = lead;
+    const job = Promise.all(deps).then(() => wait(startAt - (performance.now() - g0))).then(() => animate(ev)).then(() => { apply(ev); renderLight(); });
+    busy.set(ev.from, job); busy.set(ev.to, job);
+    jobs.push(job);
+    lead += (onScreen(ev.from) || onScreen(ev.to) ? 110 : 10) * k;
   }
-  if (best) battle(best[0], best[1]);
+  await Promise.all(jobs);
+  for (const ev of group) apply(ev); // idempotent: makes sure a skipped animation still lands
 }
-async function autoToEnd() {
-  while (!S.over) { autoTurn(); await new Promise((r) => setTimeout(r, 0)); }
+
+function apply(ev) {
+  if (ev.applied || ev.gen !== gen) return;
+  ev.applied = true;
+  if (ev.type === "reinforce") for (const [i, , fin] of ev.adds) V.troops[i] = fin;
+  if (ev.type === "battle") {
+    V.troops[ev.from] = ev.fin.from; V.troops[ev.to] = ev.fin.to; V.owner[ev.to] = ev.fin.owner;
+    fights.delete(ev.fight);
+  }
+  if (ev.type === "turn") { act = ev; if (!skipping()) showAct(); }
+  if (ev.log) { V.log.unshift(ev.log); if (V.log.length > 200) V.log.pop(); }
+}
+
+const onScreen = (i) => {
+  const r = canvas.getBoundingClientRect();
+  const [x, y] = toScreen(towns[i].ax, towns[i].ay, r);
+  return x > -30 && y > -30 && x < r.width + 30 && y < r.height + 30;
+};
+// A computer phase can hold 100+ attacks: it is squeezed to about 30 s at 正常 (60 s 慢, 12 s 快) however many there are.
+let phaseK = null;
+function budget() {
+  let n = 0;
+  for (const ev of Q) { if (ev.type === "turn" && ev.mine) break; if (ev.type === "battle") n++; }
+  return Math.min(1, 30000 / Math.max(1, n * 560));
+}
+async function animate(ev) {
+  const k = SPEEDS[speed] * (ev.atk === S.player || ev.mine ? 1 : phaseK ?? 1);
+  if (ev.type === "turn") { apply(ev); return wait(ev.mine ? 450 * k : 0); }
+  if (ev.type === "reinforce") {
+    const kk = ev.adds.some(([i]) => onScreen(i)) ? k : k * 0.15;
+    const t0 = performance.now();
+    for (const [i, n] of ev.adds) floats.push({ i, text: `+${n}`, color: "#ffe08a", t0, dur: Math.max(500, 1100 * kk), size: ev.mine ? 16 : 13 });
+    flashes.push({ at: ev.adds.map((a) => a[0]), t0, dur: Math.max(300, 700 * kk), rgb: "255,224,138", n: 1 });
+    loop();
+    await wait(200 * kk);
+    for (const [i, , fin] of ev.adds) { V.troops[i] = fin; pops.set(i, performance.now()); }
+    return wait((ev.mine ? 650 : 220) * kk);
+  }
+  if (ev.type === "battle") {
+    const kk = onScreen(ev.from) || onScreen(ev.to) ? k : k * 0.1;
+    const f = { from: ev.from, to: ev.to, color: armyColor(ev.atk), a: ev.a0, d: ev.d0, t0: performance.now(),
+      fly: (ev.atk === S.player ? 320 : 170) * kk, phase: "fly", hit: null, mine: ev.atk === S.player };
+    ev.fight = f;
+    fights.add(f); loop();
+    V.troops[ev.from] = 1; pops.set(ev.from, f.t0); // the attackers leave home, one stays
+    await wait(f.fly);
+    if (skipping()) return;
+    f.phase = "fight";
+    const steps = Math.min(ev.rounds.length, 8);
+    let prev = [ev.a0, ev.d0];
+    for (let s = 1; s <= steps; s++) {
+      const [a, d] = ev.rounds[Math.round((s * ev.rounds.length) / steps) - 1];
+      f.hit = { atk: a < prev[0], def: d < prev[1], t0: performance.now() };
+      f.a = a; f.d = d; V.troops[ev.to] = Math.max(d, ev.won ? 0 : 1);
+      prev = [a, d];
+      await wait(((ev.atk === S.player || ev.def === S.player ? 480 : 240) * kk) / steps);
+      if (skipping()) return;
+    }
+    f.phase = "done"; f.t1 = performance.now(); f.hit = null;
+    if (ev.won) {
+      recolor.set(ev.to, { from: armyColor(ev.def), to: armyColor(ev.atk), t0: f.t1, dur: Math.max(250, 520 * kk) });
+      V.owner[ev.to] = ev.fin.owner;
+    }
+    V.troops[ev.to] = ev.fin.to; pops.set(ev.to, f.t1);
+    floats.push({ i: ev.to, text: ev.won ? "攻下" : "失利", color: ev.won ? "#ffe08a" : "#ff9d8a", t0: f.t1,
+      dur: Math.max(600, 1100 * kk), size: f.mine || ev.def === S.player ? 17 : 14, box: true });
+    return wait((ev.atk === S.player ? 420 : 140) * kk);
+  }
+  return undefined;
 }
 
 // --- map rendering ----------------------------------------------------------------------------------------------
 const canvas = $("#map");
 const ctx = canvas.getContext("2d");
 const cam = { x: 0, y: 0, s: 1 };
-let bounds = null;
 function fit() {
   const r = canvas.getBoundingClientRect();
   let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
@@ -239,8 +416,7 @@ function fit() {
     if (t.county === "連江縣" || t.county === "金門縣") continue; // frame the main island; the islets are a pan away
     x0 = Math.min(x0, g.cx(c)); x1 = Math.max(x1, g.cx(c)); y0 = Math.min(y0, g.cy(c)); y1 = Math.max(y1, g.cy(c));
   }
-  bounds = { x0, y0, x1, y1 };
-  cam.s = Math.min((r.width - 40) / (x1 - x0 + 8), (r.height - 40) / (y1 - y0 + 8));
+  cam.s = Math.min((r.width - 20) / (x1 - x0 + 4), (r.height - 20) / (y1 - y0 + 4));
   cam.x = (x0 + x1) / 2; cam.y = (y0 + y1) / 2;
 }
 const toScreen = (x, y, r) => [(x - cam.x) * cam.s + r.width / 2, (y - cam.y) * cam.s + r.height / 2];
@@ -250,7 +426,10 @@ function hexPath(p, cx, cy, k = 1.03) {
   g.corners.forEach(([x, y], q) => (q ? p.lineTo(cx + x * k, cy + y * k) : p.moveTo(cx + x * k, cy + y * k)));
   p.closePath();
 }
-// static geometry: edges between towns and between counties
+// static geometry, built once: each town's cells, the foreign coast, edges between towns and between counties
+for (const t of play) { t.path = new Path2D(); for (const c of t.cells) hexPath(t.path, g.cx(c), g.cy(c)); }
+const foreign = new Path2D();
+for (let c = 0; c < g.size; c++) if (world.owner[c] === -2) hexPath(foreign, g.cx(c), g.cy(c));
 const townEdge = new Path2D(), countyEdge = new Path2D();
 for (let c = 0; c < g.size; c++) {
   const a = county[c];
@@ -265,70 +444,183 @@ for (let c = 0; c < g.size; c++) {
   }
 }
 
-function draw() {
+const hexRgb = (h) => [1, 3, 5].map((o) => parseInt(h.slice(o, o + 2), 16));
+function mix(a, b, p) {
+  const A = hexRgb(a), B = hexRgb(b);
+  return `rgb(${A.map((v, q) => Math.round(v + (B[q] - v) * p)).join(",")})`;
+}
+const ease = (p) => (p < 0 ? 0 : p > 1 ? 1 : p * p * (3 - 2 * p));
+function townFill(t, now) {
+  const rc = recolor.get(t.i);
+  if (!rc) return armyColor(V.owner[t.i]);
+  const p = (now - rc.t0) / rc.dur;
+  if (p >= 1) { recolor.delete(t.i); return armyColor(V.owner[t.i]); }
+  const base = hexRgb(rc.from).map((v, q) => v + (hexRgb(rc.to)[q] - v) * ease(p));
+  const w = Math.sin(Math.PI * Math.max(0, p)) * 0.45; // a white flash midway through the change
+  return `rgb(${base.map((v) => Math.round(v + (255 - v) * w)).join(",")})`;
+}
+function curve(f, r) { // screen-space quadratic arc from the origin anchor to the target anchor
+  let [x0, y0] = toScreen(towns[f.from].ax, towns[f.from].ay, r);
+  const [x2, y2] = toScreen(towns[f.to].ax, towns[f.to].ay, r);
+  let len = Math.hypot(x2 - x0, y2 - y0) || 1;
+  if (len < 56) { // zoomed out, neighbours are a few px apart: start the arrow further back so it stays readable
+    const u = 56 / len;
+    x0 = x2 - (x2 - x0) * u; y0 = y2 - (y2 - y0) * u; len = 56;
+  }
+  const bend = Math.min(60, len * 0.28);
+  const x1 = (x0 + x2) / 2 - ((y2 - y0) / len) * bend, y1 = (y0 + y2) / 2 + ((x2 - x0) / len) * bend;
+  const at = (t) => [(1 - t) ** 2 * x0 + 2 * (1 - t) * t * x1 + t * t * x2, (1 - t) ** 2 * y0 + 2 * (1 - t) * t * y1 + t * t * y2];
+  return { x0, y0, x1, y1, x2, y2, at, len };
+}
+function pill(text, x, y, fill, ink, size, ring) {
+  ctx.font = `700 ${size}px "PingFang TC","Noto Sans TC",sans-serif`;
+  const w = Math.max(size * 1.5, ctx.measureText(text).width + size * 0.9), h = size * 1.55;
+  ctx.beginPath(); ctx.roundRect(x - w / 2, y - h / 2, w, h, h / 2);
+  ctx.fillStyle = fill; ctx.fill();
+  ctx.lineWidth = 2; ctx.strokeStyle = ring || "rgba(8,10,14,.9)"; ctx.stroke();
+  ctx.fillStyle = ink; ctx.fillText(text, x, y + 0.5);
+  return [x - w / 2, y - h / 2, x + w / 2, y + h / 2];
+}
+
+function draw(now = performance.now()) {
   const r = canvas.getBoundingClientRect();
   const dpr = devicePixelRatio || 1;
-  if (canvas.width !== Math.round(r.width * dpr)) { canvas.width = Math.round(r.width * dpr); canvas.height = Math.round(r.height * dpr); }
+  if (canvas.width !== Math.round(r.width * dpr) || canvas.height !== Math.round(r.height * dpr)) {
+    canvas.width = Math.round(r.width * dpr); canvas.height = Math.round(r.height * dpr);
+  }
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = "#13283b"; ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.setTransform(dpr * cam.s, 0, 0, dpr * cam.s, dpr * (r.width / 2 - cam.x * cam.s), dpr * (r.height / 2 - cam.y * cam.s));
-  // land of other areas (Fujian) as faint context
-  ctx.fillStyle = "#26303a";
-  const fp = new Path2D();
-  for (let c = 0; c < g.size; c++) if (world.owner[c] === -2) hexPath(fp, g.cx(c), g.cy(c));
-  ctx.fill(fp);
-  const targets = selected != null ? new Set(enemyAdj(towns[selected])) : new Set();
-  const byColor = new Map();
-  for (const t of play) {
-    const col = armies.byKey.get(S.owner[t.i]).color;
-    if (!byColor.has(col)) byColor.set(col, new Path2D());
-    for (const c of t.cells) hexPath(byColor.get(col), g.cx(c), g.cy(c));
-  }
-  for (const [col, p] of byColor) { ctx.fillStyle = col; ctx.fill(p); }
-  // player's land: light wash; targets: hatch-like glow
-  const hp = new Path2D(), tp = new Path2D();
-  for (const t of play) {
-    if (S.owner[t.i] === S.player) for (const c of t.cells) hexPath(hp, g.cx(c), g.cy(c), 1);
-    if (targets.has(t.i)) for (const c of t.cells) hexPath(tp, g.cx(c), g.cy(c), 1);
-  }
-  ctx.fillStyle = "rgba(255,255,255,0.16)"; ctx.fill(hp);
-  ctx.fillStyle = "rgba(224,122,106,0.45)"; ctx.fill(tp);
+  ctx.fillStyle = "#26303a"; ctx.fill(foreign); // other land (Fujian coast) as faint context
+  for (const t of play) { ctx.fillStyle = townFill(t, now); ctx.fill(t.path); }
+  // player's land: light wash; attack targets: red glow
+  const idle = !playing;
+  const targets = idle && selected != null && S ? new Set(enemyAdj(towns[selected])) : new Set();
+  ctx.fillStyle = "rgba(255,255,255,0.16)";
+  for (const t of play) if (V.owner[t.i] === V.player) ctx.fill(t.path);
+  ctx.fillStyle = "rgba(224,122,106,0.5)";
+  for (const i of targets) ctx.fill(towns[i].path);
   ctx.lineCap = "round"; ctx.lineJoin = "round";
   ctx.strokeStyle = "rgba(10,12,16,0.55)"; ctx.lineWidth = 1.1 / cam.s; ctx.stroke(townEdge);
   ctx.strokeStyle = "rgba(10,12,16,0.9)"; ctx.lineWidth = 2.4 / cam.s; ctx.stroke(countyEdge);
-  // sea routes
   ctx.setLineDash([4 / cam.s, 4 / cam.s]); ctx.strokeStyle = "rgba(200,220,240,0.45)"; ctx.lineWidth = 1.2 / cam.s;
   ctx.beginPath();
   for (const [a, b] of seaLinks) { ctx.moveTo(towns[a].ax, towns[a].ay); ctx.lineTo(towns[b].ax, towns[b].ay); }
   ctx.stroke(); ctx.setLineDash([]);
-  // outline of the selected origin
-  if (selected != null) {
-    const sp = new Path2D();
-    for (const c of towns[selected].cells) hexPath(sp, g.cx(c), g.cy(c), 1);
-    ctx.strokeStyle = "#ffe08a"; ctx.lineWidth = 3 / cam.s; ctx.stroke(sp);
+  // pulsing outlines: reinforcements, clicked log entries; the two towns of every battle
+  for (let q = flashes.length - 1; q >= 0; q--) {
+    const fl = flashes[q], p = (now - fl.t0) / fl.dur;
+    if (p >= 1) { flashes.splice(q, 1); continue; }
+    const alpha = Math.abs(Math.sin(Math.PI * p * fl.n)) * 0.95;
+    ctx.strokeStyle = `rgba(${fl.rgb},${alpha})`; ctx.lineWidth = 3.2 / cam.s;
+    for (const i of fl.at) if (towns[i].path) { ctx.stroke(towns[i].path); ctx.fillStyle = `rgba(${fl.rgb},${alpha * 0.22})`; ctx.fill(towns[i].path); }
   }
-  // labels: troop counts (and names when zoomed in), biggest garrisons first, no overlaps
+  for (const f of fights) {
+    ctx.lineWidth = 3 / cam.s;
+    ctx.strokeStyle = "#fff6d8"; ctx.stroke(towns[f.from].path);
+    const hot = f.hit && now - f.hit.t0 < 140;
+    ctx.strokeStyle = hot ? "#ff5a4a" : "#ffb2a6"; ctx.stroke(towns[f.to].path);
+  }
+  if (idle && selected != null) { ctx.strokeStyle = "#ffe08a"; ctx.lineWidth = 3 / cam.s; ctx.stroke(towns[selected].path); }
+
+  // screen space: troop numbers on every town that has room, then battles and floating texts on top
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.lineJoin = "round";
   const rpx = g.R * cam.s;
   const named = rpx >= 9;
+  const size = rpx < 3 ? 10 : rpx < 6 ? 11 : 12;
   const placed = [];
-  const order = [...play].sort((a, b) => S.troops[b.i] - S.troops[a.i]);
-  ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.lineJoin = "round";
+  const busy = new Set();
+  for (const f of fights) { busy.add(f.to); }
+  // battles reserve their room first
+  const arts = [];
+  for (const f of fights) {
+    const c = curve(f, r);
+    const [tx, ty] = c.at(1);
+    placed.push([tx - 18, ty - 13, tx + 18, ty + 13]);
+    arts.push([f, c]);
+  }
+  const order = [...play].sort((a, b) => (V.owner[b.i] === V.player) - (V.owner[a.i] === V.player) || V.troops[b.i] - V.troops[a.i]);
   for (const t of order) {
+    if (busy.has(t.i)) continue;
     const [sx, sy] = toScreen(t.ax, t.ay, r);
     if (sx < -40 || sy < -20 || sx > r.width + 40 || sy > r.height + 20) continue;
-    const label = named ? `${t.name} ${S.troops[t.i]}` : String(S.troops[t.i]);
-    ctx.font = `600 ${named ? 12 : 11}px "PingFang TC","Noto Sans TC",sans-serif`;
-    const w = ctx.measureText(label).width + 6, h = 15;
+    const label = named ? `${t.name} ${V.troops[t.i]}` : String(V.troops[t.i]);
+    const pt = pops.get(t.i);
+    let sz = size + (named ? 1 : 0);
+    if (pt != null) { const p = (now - pt) / 450; if (p >= 1) pops.delete(t.i); else sz *= 1 + 0.6 * Math.sin(Math.PI * p); }
+    ctx.font = `700 ${sz}px "PingFang TC","Noto Sans TC",sans-serif`;
+    const w = ctx.measureText(label).width + 4, h = sz + 3;
     const box = [sx - w / 2, sy - h / 2, sx + w / 2, sy + h / 2];
     if (placed.some((b) => !(box[2] < b[0] || box[0] > b[2] || box[3] < b[1] || box[1] > b[3]))) continue;
     placed.push(box);
-    ctx.lineWidth = 3; ctx.strokeStyle = "rgba(8,10,14,.85)"; ctx.fillStyle = S.owner[t.i] === S.player ? "#fff3c4" : "#f2f2f2";
+    ctx.lineWidth = 3; ctx.strokeStyle = "rgba(8,10,14,.85)"; ctx.fillStyle = V.owner[t.i] === V.player ? "#fff3c4" : "#f2f2f2";
     ctx.strokeText(label, sx, sy); ctx.fillText(label, sx, sy);
   }
+  for (const [f, c] of arts) drawFight(f, c, now);
+  for (let q = floats.length - 1; q >= 0; q--) {
+    const fl = floats[q], p = (now - fl.t0) / fl.dur;
+    if (p >= 1) { floats.splice(q, 1); continue; }
+    const [sx, sy] = toScreen(towns[fl.i].ax, towns[fl.i].ay, r);
+    const y = sy - 14 - 26 * ease(Math.min(1, p * 1.6));
+    ctx.globalAlpha = p < 0.7 ? 1 : 1 - (p - 0.7) / 0.3;
+    if (fl.box) pill(fl.text, sx, y, "rgba(12,16,22,.92)", fl.color, fl.size, fl.color);
+    else {
+      ctx.font = `800 ${fl.size}px "PingFang TC","Noto Sans TC",sans-serif`;
+      ctx.lineWidth = 4; ctx.strokeStyle = "rgba(8,10,14,.9)"; ctx.strokeText(fl.text, sx, y);
+      ctx.fillStyle = fl.color; ctx.fillText(fl.text, sx, y);
+    }
+    ctx.globalAlpha = 1;
+  }
 }
-let queued = false;
-const requestDraw = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; if (S) draw(); }); } };
+function drawFight(f, c, now) {
+  const fade = f.phase === "done" ? Math.max(0, 1 - (now - f.t1) / 380) : 1;
+  const grow = f.phase === "fly" ? ease((now - f.t0) / Math.max(1, f.fly)) : 1;
+  ctx.globalAlpha = fade;
+  // arrow: dark casing, army colour, head at the target
+  const steps = 18, end = Math.max(0.05, grow);
+  ctx.beginPath();
+  for (let s = 0; s <= steps; s++) { const [x, y] = c.at((s / steps) * end * 0.92); s ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
+  ctx.lineCap = "round";
+  ctx.lineWidth = 7; ctx.strokeStyle = "rgba(8,10,14,.85)"; ctx.stroke();
+  ctx.lineWidth = 4; ctx.strokeStyle = f.color; ctx.stroke();
+  if (grow > 0.5) {
+    const [hx, hy] = c.at(0.92), [bx, by] = c.at(0.84);
+    const ang = Math.atan2(hy - by, hx - bx);
+    ctx.beginPath();
+    ctx.moveTo(hx + Math.cos(ang) * 9, hy + Math.sin(ang) * 9);
+    ctx.lineTo(hx + Math.cos(ang + 2.4) * 9, hy + Math.sin(ang + 2.4) * 9);
+    ctx.lineTo(hx + Math.cos(ang - 2.4) * 9, hy + Math.sin(ang - 2.4) * 9);
+    ctx.closePath(); ctx.fillStyle = f.color; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = "rgba(8,10,14,.85)"; ctx.stroke();
+  }
+  // attackers: a token that flies along the arrow and then waits at the border, counting down each round
+  const shake = (on) => (on && now - f.hit.t0 < 160 ? Math.sin((now - f.hit.t0) / 12) * 3 : 0);
+  if (f.phase !== "done") {
+    const [px, py] = c.at(f.phase === "fly" ? 0.5 * grow : 0.5);
+    pill(String(f.a), px + shake(f.hit?.atk), py, f.color, "#fff", 13, f.hit?.atk && now - f.hit.t0 < 160 ? "#ff5a4a" : "#fff6d8");
+  }
+  // defenders at the target
+  const hot = f.hit?.def && now - f.hit.t0 < 160;
+  pill(String(V.troops[f.to]), c.x2 + shake(f.hit?.def), c.y2, armyColor(V.owner[f.to]), "#fff", 13, hot ? "#ff5a4a" : "rgba(8,10,14,.9)");
+  ctx.globalAlpha = 1;
+}
+let looping = false, queued = false;
+const animating = () => playing || fights.size || floats.length || flashes.length || recolor.size || pops.size;
+function loop() {
+  if (looping) return;
+  looping = true;
+  const frame = (now) => {
+    if (V) draw(now);
+    if (animating()) requestAnimationFrame(frame);
+    else { looping = false; if (V) draw(); }
+  };
+  requestAnimationFrame(frame);
+}
+const requestDraw = () => {
+  if (looping || queued) return;
+  queued = true;
+  requestAnimationFrame(() => { queued = false; if (V) draw(); });
+};
 
 // --- input ------------------------------------------------------------------------------------------------------
 const pointers = new Map();
@@ -354,12 +646,14 @@ canvas.addEventListener("pointermove", (e) => {
     if (drag.moved) { cam.x -= dx / cam.s; cam.y -= dy / cam.s; drag.x = e.clientX; drag.y = e.clientY; requestDraw(); }
   }
 });
-canvas.addEventListener("pointerup", (e) => {
+const lift = (e) => {
   pointers.delete(e.pointerId);
   if (pointers.size < 2) pinch = null;
-  if (drag && !drag.moved) click(e.clientX, e.clientY);
+  if (drag && !drag.moved && e.type === "pointerup") click(e.clientX, e.clientY);
   drag = null;
-});
+};
+canvas.addEventListener("pointerup", lift);
+canvas.addEventListener("pointercancel", lift);
 canvas.addEventListener("wheel", (e) => { e.preventDefault(); zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.002)); }, { passive: false });
 function zoomAt(sx, sy, f) {
   const r = canvas.getBoundingClientRect();
@@ -377,61 +671,114 @@ function townAt(sx, sy) {
 function click(sx, sy) {
   if (!S || S.over) return;
   const t = townAt(sx, sy);
+  if (playing) { if (t != null) { inspect = t; renderLight(); } return; } // look, but no orders while the map catches up
   if (t == null) { selected = null; render(); return; }
   inspect = t;
   if (selected != null && t !== selected && S.owner[t] !== S.player && towns[selected].adj.has(t)) {
-    battle(selected, t);
-    if (S.troops[selected] < 2) selected = S.owner[t] === S.player && S.troops[t] >= 2 ? t : null;
-    if (checkOver()) log(S.over.text, true);
-  } else if (S.owner[t] === S.player && S.troops[t] >= 2 && enemyAdj(towns[t]).length) selected = t;
+    const from = selected;
+    battle(from, t);
+    selected = S.owner[t] === S.player && S.troops[t] >= 2 && enemyAdj(towns[t]).length ? t : null;
+    if (selected == null && S.troops[from] >= 2) selected = from;
+    if (checkOver()) emit({ type: "log", log: log(S.over.text, true) });
+    kick();
+    return;
+  }
+  if (S.owner[t] === S.player && S.troops[t] >= 2 && enemyAdj(towns[t]).length) selected = t;
   else if (S.owner[t] === S.player) selected = null;
   render();
+}
+// a log entry was clicked: pulse its towns, and bring them into view if none is on screen
+function flashLog(e) {
+  const at = e.at.filter((i) => towns[i].path);
+  if (!at.length) return;
+  if (!at.some(onScreen)) {
+    cam.x = at.reduce((s, i) => s + towns[i].ax, 0) / at.length;
+    cam.y = at.reduce((s, i) => s + towns[i].ay, 0) / at.length;
+    cam.s = Math.max(cam.s, 8);
+  }
+  flashes.push({ at, t0: performance.now(), dur: 1400, rgb: "255,255,255", n: 3 });
+  loop();
 }
 
 // --- side panel -------------------------------------------------------------------------------------------------
 const side = $("#side");
+const actbar = $("#actbar");
+function showAct() {
+  if (!S || !V) { actbar.hidden = true; return; }
+  actbar.hidden = false;
+  const busyNow = !!playing;
+  let html;
+  if (S.over && !busyNow) html = `<b>${esc(S.over.text)}</b>`;
+  else if (busyNow && act && !act.mine) html = `電腦回合 <span class="sw" style="background:${armyColor(act.army)}"></span><b>${esc(armyName(act.army))}</b> 行動中${act.n ? `（${act.n}/${act.of}）` : ""}`;
+  else if (busyNow) html = `<span class="sw" style="background:${armyColor(S.player)}"></span><b>你</b>（${esc(armyName(S.player))}）`;
+  else html = `<span class="sw" style="background:${armyColor(S.player)}"></span>你的回合：點自己的區，再點相鄰敵區進攻`;
+  actbar.innerHTML = `<span>${html}</span>${busyNow ? `<button id="skipanim">跳過動畫 ⏭</button>` : ""}`;
+  const sk = $("#skipanim");
+  if (sk) sk.onclick = () => { rushing = true; wakeAll(); };
+}
+let lightQueued = false;
+function renderLight() { // panel refresh while animations play, at most once a frame
+  if (lightQueued) return;
+  lightQueued = true;
+  requestAnimationFrame(() => { lightQueued = false; render(); });
+}
 function render() {
   if (!S) return renderSetup();
   const me = armies.byKey.get(S.player);
+  const busyNow = !!playing;
   const counts = new Map(), troops = new Map();
-  for (const t of play) { counts.set(S.owner[t.i], (counts.get(S.owner[t.i]) || 0) + 1); troops.set(S.owner[t.i], (troops.get(S.owner[t.i]) || 0) + S.troops[t.i]); }
+  for (const t of play) { counts.set(V.owner[t.i], (counts.get(V.owner[t.i]) || 0) + 1); troops.set(V.owner[t.i], (troops.get(V.owner[t.i]) || 0) + V.troops[t.i]); }
   const rank = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
   const it = inspect != null ? towns[inspect] : null;
+  const over = S.over && !busyNow;
+  const keepScroll = $("#log")?.scrollTop || 0;
   side.innerHTML = `
-    <div class="status">${S.over ? `<b>${esc(S.over.text)}</b>` : `第 <b>${S.turn}</b> / ${MAX_TURNS} 回合 · 你是 <span class="sw" style="background:${me.color}"></span><b>${esc(me.name)}</b>`}<br>
+    <div class="status">${over ? `<b>${esc(S.over.text)}</b>` : `第 <b>${Math.min(S.turn, MAX_TURNS)}</b> / ${MAX_TURNS} 回合 · 你是 <span class="sw" style="background:${me.color}"></span><b>${esc(me.name)}</b>`}<br>
       占 ${counts.get(S.player) || 0} / ${play.length} 區 · 兵力 ${fmt(troops.get(S.player) || 0)}
-      ${S.over ? "" : `<br>${selected != null ? `出發地：<b>${esc(towns[selected].name)}</b>（${S.troops[selected]} 兵），點紅色相鄰區進攻。` : "點自己兵力 ≥ 2 的前線區選出發地。"}`}</div>
+      ${over ? "" : `<br>${busyNow ? "播放中…（可拖曳、縮放地圖；按地圖上的「跳過動畫」直接看結果）" : selected != null ? `出發地：<b>${esc(towns[selected].name)}</b>（${S.troops[selected]} 兵），點紅色相鄰區進攻。` : "點自己兵力 ≥ 2 的前線區選出發地。"}`}</div>
     <div class="btns">
-      <button class="primary" id="end" ${S.over ? "disabled" : ""}>結束回合</button>
-      <button id="auto" ${S.over ? "disabled" : ""}>電腦代打一回合</button>
+      <button class="primary" id="end" ${S.over || busyNow ? "disabled" : ""}>結束回合</button>
+      <button id="auto" ${S.over || busyNow ? "disabled" : ""}>電腦代打一回合</button>
       <button id="autoall" ${S.over ? "disabled" : ""}>自動打完</button>
       <button id="restart">重新開始</button>
     </div>
+    <div class="speed"><span>動畫速度</span><div class="seg">${Object.keys(SPEEDS).map((k) => `<button data-sp="${k}" class="${k === speed ? "on" : ""}">${SPEED_LABEL[k]}</button>`).join("")}</div></div>
     <h2>勢力排行</h2>
     <table><tr><th>軍</th><th class="n">區</th><th class="n">兵力</th></tr>
       ${rank.map(([k, n]) => { const a = armies.byKey.get(k); return `<tr><td><span class="sw" style="background:${a.color}"></span>${esc(a.name)}</td><td class="n">${n}</td><td class="n">${fmt(troops.get(k))}</td></tr>`; }).join("")}</table>
     ${it ? townInfo(it) : `<h2>區資料</h2><p style="color:var(--dim)">點地圖上的區看它的開票結果。</p>`}
-    <h2>戰報</h2><div id="log">${S.log.slice(0, 60).map((l) => `<div class="${l.me ? "me" : ""}">${esc(l.text)}</div>`).join("")}</div>
+    <h2>對戰紀錄 <small style="color:var(--dim);font-weight:400">（點一則，地圖閃出那兩區）</small></h2>
+    <div id="log">${V.log.slice(0, 80).map((l, n) => `<div class="${l.me ? "me" : ""}${l.at.length ? " go" : ""}" data-l="${n}">${esc(l.text)}</div>`).join("")}</div>
     <p style="font-size:11px;color:var(--dim)">初始版圖與兵力依中選會 2026-11-28 開票結果（兵力＝得票 ÷ 1,000），純屬遊戲。</p>`;
-  $("#end").onclick = endTurn;
-  $("#auto").onclick = autoTurn;
+  $("#log").scrollTop = keepScroll;
+  $("#end").onclick = () => endTurn();
+  $("#auto").onclick = () => autoTurn();
   $("#autoall").onclick = autoToEnd;
-  $("#restart").onclick = () => { S = null; render(); };
+  $("#restart").onclick = () => { rushing = true; wakeAll(); Q.length = 0; gen++; S = null; selected = null; inspect = null; render(); };
+  side.querySelectorAll("[data-sp]").forEach((b) => (b.onclick = () => {
+    speed = b.dataset.sp; localStorage.setItem("ew-speed", speed);
+    if (speed === "skip") wakeAll();
+    render();
+  }));
+  side.querySelectorAll("#log [data-l]").forEach((d) => (d.onclick = () => flashLog(V.log[+d.dataset.l])));
   requestDraw();
+  showAct();
   const b = $("#banner");
-  b.hidden = !S.over; if (S.over) b.textContent = S.over.text;
+  b.hidden = !over; if (over) b.textContent = S.over.text;
 }
 function townInfo(t) {
   const e = t.e;
-  const owner = t.cells.length ? armies.byKey.get(S.owner[t.i]) : null;
+  const owner = t.cells.length ? armies.byKey.get(V.owner[t.i]) : null;
   return `<h2>${esc(t.county)}${esc(t.name)}</h2>
-    ${owner ? `<div class="row"><span>目前</span><span><span class="sw" style="background:${owner.color}"></span>${esc(owner.name)} · ${S.troops[t.i]} 兵</span></div>` : ""}
+    ${owner ? `<div class="row"><span>目前</span><span><span class="sw" style="background:${owner.color}"></span>${esc(owner.name)} · ${V.troops[t.i]} 兵</span></div>` : ""}
     <div class="row"><span>${e.subject === "C1" ? "直轄市長" : "縣市長"}選舉 有效票合計</span><span>${fmt(e.total)}</span></div>
     <table><tr><th>號</th><th>候選人</th><th>政黨</th><th class="n">得票</th></tr>
       ${e.cands.map((c) => `<tr${c.no === e.winner ? ' style="font-weight:700"' : ""}><td>${c.no}</td><td>${esc(c.name)}</td><td>${esc(c.party === "無黨籍及未經政黨推薦" ? "無黨籍" : c.party)}</td><td class="n">${fmt(c.votes)}</td></tr>`).join("")}</table>
     <p style="font-size:11px;color:var(--dim)">來源：中選會選舉資料庫，${esc(election.vote_date)} 開票結果。</p>`;
 }
 function renderSetup() {
+  showAct();
+  $("#banner").hidden = true;
   side.innerHTML = `
     <h2>選一支軍隊</h2>
     <p style="color:var(--dim);font-size:13px">每個鄉鎮市區歸給該區市長／縣市長得票最多的候選人，兵力＝得票 ÷ 1,000。依中選會開票結果劃分，純屬遊戲。</p>
@@ -445,24 +792,26 @@ function renderSetup() {
   $("#start").onclick = () => newGame();
   preview(false);
 }
-function preview(rerender = true) {
-  // the map shows the starting armies before the game starts
-  const keep = S;
-  S = { player: chosen, owner: [], troops: [], log: [] };
-  for (const t of play) { S.owner[t.i] = t.startArmy; S.troops[t.i] = t.startTroops; }
+function preview(rerender = true) { // the map shows the starting armies before the game starts
+  V = { player: chosen, owner: [], troops: [], log: [] };
+  for (const t of play) { V.owner[t.i] = t.startArmy; V.troops[t.i] = t.startTroops; }
   draw();
-  S = keep;
   if (rerender) renderSetup();
 }
 
 $("#btn-help").onclick = () => ($("#help").hidden = false);
 $("#help-close").onclick = () => ($("#help").hidden = true);
 $("#help").onclick = (e) => { if (e.target.id === "help") $("#help").hidden = true; };
-addEventListener("resize", () => { if (S) requestDraw(); else preview(false); });
+addEventListener("resize", () => requestDraw());
 fit();
 render();
 // for tests: window.__game
-window.__game = { get state() { return S; }, newGame, endTurn, autoTurn, autoToEnd, choose: (k, m) => { if (m && m !== mode) { mode = m; armies = buildArmies(mode); } chosen = k; },
+window.__game = { get state() { return S; }, get view() { return V; }, newGame, endTurn, autoTurn, autoToEnd,
+  choose: (k, m) => { if (m && m !== mode) { mode = m; armies = buildArmies(mode); } chosen = k; },
   armies: () => armies.list, play,
+  idle: () => playing || Promise.resolve(),
+  get busy() { return !!playing; },
+  setSpeed(s) { speed = s; },
+  fit() { fit(); requestDraw(); },
   focus(i, scale = 14) { cam.x = towns[i].ax; cam.y = towns[i].ay; cam.s = scale; requestDraw(); },
   screenOf(i) { const r = canvas.getBoundingClientRect(); const [x, y] = toScreen(towns[i].ax, towns[i].ay, r); return [x + r.left, y + r.top]; } };
